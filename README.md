@@ -6,3 +6,9 @@ A non-native file watcher implementation for [LSP](https://packagecontrol.io/pac
 
 * Install `LSP-file-watcher-rust` from Package Control
 * Restart Sublime.
+
+The watcher binary for your platform is downloaded from the [GitHub release](https://github.com/sublimelsp/LSP-file-watcher-rust/releases) matching the installed version of the package, into the `Package Storage/LSP-file-watcher-rust` directory, the first time a file watcher is needed.
+
+## Development
+
+When the package runs from a clone of this repository, a binary built with `cargo build --release` (in `target/release/`) is used if it exists. Otherwise the binary of the latest release is downloaded.
