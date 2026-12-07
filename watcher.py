@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .plugin.binary import resolve_watcher_binary
 from .plugin.transports import AbstractProcessor
 from .plugin.transports import ProcessTransport
 from .plugin.transports import StopLoopError
@@ -18,9 +19,8 @@ from typing import IO
 from typing import Protocol
 import subprocess
 import sys
+import threading
 import weakref
-
-RUST_WATCHER_CLI_PATH = (Path(__file__).parent / 'rust-watcher')
 
 Uid = str
 
@@ -54,30 +54,66 @@ class EventCollector(Protocol):
 
 class ProcessHandler(TransportCallbacks[str]):
     def __init__(self, event_collector: EventCollector) -> None:
+        self._lock = threading.Lock()
         self._transport: Transport[str] | None = None
+        # Payloads sent before the process has started. `None` once it has started or ended.
+        self._queued_payloads: list[str] | None = []
+        self._ended = False
         self._pending_events: dict[Uid, list[FileWatcherEvent]] = {}
         self._event_collector = event_collector
-        self._start_process()
+        # Starting the process might involve downloading the binary first so don't block the caller.
+        threading.Thread(target=self._start_process, name='lspwatcher-start', daemon=True).start()
+
+    @property
+    def ended(self) -> bool:
+        """Whether the process has ended or failed to start."""
+        return self._ended
 
     def _start_process(self) -> None:
         # log('Starting watcher process')
-        # The binary is built for the Windows GUI subsystem, so it gets no console window anyway. Don't rely on that alone.
-        process = subprocess.Popen(
-            [RUST_WATCHER_CLI_PATH], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
-        if not process or not process.stdin or not process.stdout:
-            raise RuntimeError('Failed initializing watcher process')
-        self._transport = ProcessTransport(
-            'lspwatcher', process, None, process.stdout, process.stdin, process.stderr, StringTransportHandler(), self)
+        try:
+            binary_path = resolve_watcher_binary()
+            # The binary is built for the Windows GUI subsystem, so it gets no console window anyway. Don't rely on
+            # that alone.
+            process = subprocess.Popen(
+                [binary_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
+            if not process.stdin or not process.stdout:
+                raise RuntimeError('Failed initializing watcher process')
+        except Exception as ex:
+            log(f'ERROR: Failed starting watcher process: {ex}')
+            with self._lock:
+                self._queued_payloads = None
+                self._ended = True
+            return
+        with self._lock:
+            if self._queued_payloads is None:
+                # Ended before the process has started.
+                process.kill()
+                process.wait()
+                return
+            self._transport = ProcessTransport(
+                'lspwatcher', process, None, process.stdout, process.stdin, process.stderr, StringTransportHandler(),
+                self)
+            for payload in self._queued_payloads:
+                self._transport.send(payload)
+            self._queued_payloads = None
 
     def send(self, payload: str) -> None:
-        if self._transport:
-            self._transport.send(payload)
+        with self._lock:
+            if self._transport:
+                self._transport.send(payload)
+            elif self._queued_payloads is not None:
+                self._queued_payloads.append(payload)
 
     def end_process(self, exit_code: int, exception: Exception | None = None) -> None:
-        if self._transport:
-            self._transport.close()
+        with self._lock:
+            transport = self._transport
             self._transport = None
+            self._queued_payloads = None
+            self._ended = True
+        if transport:
+            transport.close()
             if exit_code != 0:
                 log(f'Watcher process ended. Exit code: {exit_code}, Exception: {exception}')
 
@@ -161,7 +197,7 @@ class RustFileWatcher(EventCollector):
         handler: FileWatcherProtocol
     ) -> None:
         self._handlers[str(controller_id)] = (weakref.ref(handler), root_path)
-        if not self._process_handler:
+        if not self._process_handler or self._process_handler.ended:
             self._process_handler = ProcessHandler(self)
         # log('Starting watcher for directory "{}". Pattern: {}. Ignores: {}'.format(root_path, patterns, ignores))
         register_data = {
