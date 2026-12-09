@@ -701,14 +701,15 @@ impl WatcherState {
 }
 
 // FSEvents on macOS is inherently recursive and incurs a full stream
-// stop/restart per `watch()` call (see notify::fsevent::watch_inner). Acquiring
-// one watch per directory under cwd would mean N stream restarts for an
-// initial scan, taking ~1 s each on real projects. Instead we install a single
+// stop/restart per `watch()` call that adds a new stream root (see
+// notify::fsevent::watch_inner). Acquiring one watch per directory under cwd
+// would mean many stream restarts for an initial scan, taking ~1 s each on
+// real projects. Instead we install a single
 // recursive watch on each registration's cwd and rely on PatternMatcher /
 // WatcherState to filter sub-tree events in user space (mirroring chokidar 3).
 //
 // ReadDirectoryChangesW on Windows watches a subtree natively too. Watching
-// each directory there costs a directory handle, a semaphore and a 16 KB buffer
+// each directory there costs a directory handle, a semaphore and a 64 KiB buffer
 // per directory, which reaches gigabytes on large trees, so Windows also uses
 // one recursive watch per cwd.
 //
@@ -794,12 +795,12 @@ fn dispatch_worker(
     states: States,
 ) {
     while let Ok(event) = rx.recv() {
-        // notify's inotify backend (v8) subscribes to IN_OPEN/IN_CLOSE_*, surfacing
-        // them as EventKind::Access(Open|Close). Our own fs::read_dir in
-        // handle_directory triggers IN_OPEN on that directory, which would loop
-        // back here and call read_dir again — unbounded feedback that pins CPU
-        // and bloats RAM. Access events also tell us nothing about file
-        // existence or contents, so drop them outright.
+        // The watcher is configured with EventKindMask::CORE, so backends should
+        // not report access events. Keep dropping them as a safeguard: on
+        // inotify, our own fs::read_dir in handle_directory triggers IN_OPEN on
+        // that directory, which would loop back here and call read_dir again —
+        // unbounded feedback that pins CPU and bloats RAM. Access events also
+        // tell us nothing about file existence or contents.
         if matches!(event.kind, notify::EventKind::Access(_)) {
             continue;
         }
@@ -957,14 +958,19 @@ fn main() {
     let states: States = Box::leak(Box::new(Mutex::new(HashMap::new())));
 
     let (event_tx, event_rx) = mpsc::channel::<notify::Event>();
-    let watcher =
-        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
+    // Only create/remove/modify events: access events carry nothing we use, and
+    // excluding them here keeps inotify from subscribing to IN_OPEN/IN_CLOSE_*.
+    let config = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
+    let watcher = notify::RecommendedWatcher::new(
+        move |result: notify::Result<notify::Event>| match result {
             Ok(e) => {
                 let _ = event_tx.send(e);
             }
             Err(e) => eprintln!("watcher error: {e:?}"),
-        })
-        .expect("failed to create watcher");
+        },
+        config,
+    )
+    .expect("failed to create watcher");
 
     let hub: HubHandle = Box::leak(Box::new(Mutex::new(Hub {
         watcher,
